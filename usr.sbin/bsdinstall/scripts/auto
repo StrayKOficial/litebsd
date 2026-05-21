@@ -454,10 +454,7 @@ fi
 [ -z "$BSDINSTALL_SKIP_HARDENING" ] && bsdinstall hardening
 [ -z "$BSDINSTALL_SKIP_FIRMWARE" ] && bsdinstall firmware
 
-[ -z "$BSDINSTALL_SKIP_USERS" ] && bsddialog --backtitle "$OSNAME Installer" \
-	--title "Add User Accounts" --yesno \
-    "Would you like to add users to the installed system now?" 0 0 && \
-    bsdinstall adduser
+[ -z "$BSDINSTALL_SKIP_USERS" ] && bsdinstall desktopconfig || error "Desktop and user configuration failed"
 
 # Allow user to change his mind
 [ -z "$BSDINSTALL_SKIP_FINALCONFIG" ] && bsdinstall finalconfig

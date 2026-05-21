@@ -1,0 +1,246 @@
+#!/bin/sh
+#
+# LiteBSD: Desktop & User Accounts Setup Script
+#
+# Provides out-of-the-box GUI/CLI installations, Display Manager selections,
+# custom user creation, Wheel/Sudo privileges setup, and automatic GPU driver configurations.
+#
+
+BSDCFG_SHARE="/usr/share/bsdconfig"
+. $BSDCFG_SHARE/common.subr || exit 1
+
+: ${BSDDIALOG_OK=0}
+
+# -------------------------------------------------------------
+# 1. Select Desktop Environment
+# -------------------------------------------------------------
+exec 5>&1
+DESKTOP=$(bsddialog --backtitle "LiteBSD Installer" \
+    --title "Desktop Setup" \
+    --ok-label "Select" \
+    --no-cancel \
+    --menu "Choose a User Interface for your LiteBSD installation:" \
+    0 0 0 \
+    "KDE" "KDE Plasma (Modern, beautiful & feature-rich - Recommended)" \
+    "XFCE" "XFCE Desktop (Lightweight, robust & fast)" \
+    "GNOME" "GNOME Desktop (Modern, minimalist & clean)" \
+    "CLI" "Command Line Only (Pure base system console)" 2>&1 1>&5)
+retval=$?
+exec 5>&-
+
+[ $retval -ne $BSDDIALOG_OK ] && exit 1
+
+DM="none"
+if [ "$DESKTOP" != "CLI" ]; then
+    # -------------------------------------------------------------
+    # 2. Select Display Manager (Login Screen)
+    # -------------------------------------------------------------
+    # Suggest default DM based on selected desktop
+    case "$DESKTOP" in
+        "KDE")   DEFAULT_DM="SDDM" ;;
+        "XFCE")  DEFAULT_DM="LightDM" ;;
+        "GNOME") DEFAULT_DM="GDM" ;;
+    esac
+
+    exec 5>&1
+    DM=$(bsddialog --backtitle "LiteBSD Installer" \
+        --title "Display Manager (Login Screen)" \
+        --ok-label "Select" \
+        --no-cancel \
+        --default-item "$DEFAULT_DM" \
+        --menu "Choose the display manager to load at boot time:" \
+        0 0 0 \
+        "SDDM" "Simple Desktop Display Manager (Highly recommended for KDE)" \
+        "LightDM" "Lightweight & customizable display manager" \
+        "GDM" "GNOME Display Manager" \
+        "None" "Disable login screen (Boot directly to text console)" 2>&1 1>&5)
+    retval=$?
+    exec 5>&-
+    
+    [ $retval -ne $BSDDIALOG_OK ] && exit 1
+fi
+
+# -------------------------------------------------------------
+# 3. Create Custom User Account
+# -------------------------------------------------------------
+ADD_USER="NO"
+if bsddialog --backtitle "LiteBSD Installer" \
+    --title "Add User Account" \
+    --yesno "Would you like to add a standard desktop user account now?" 0 0; then
+    ADD_USER="YES"
+fi
+
+USERNAME=""
+REALNAME=""
+PASSWORD=""
+IS_ADMIN="NO"
+
+if [ "$ADD_USER" = "YES" ]; then
+    while :; do
+        exec 5>&1
+        USERNAME=$(bsddialog --backtitle "LiteBSD Installer" \
+            --title "Create Account: Username" \
+            --inputbox "Enter a username (alphanumeric, lowercase):" 0 0 2>&1 1>&5)
+        exec 5>&-
+        
+        # Simple username validation
+        if echo "$USERNAME" | grep -Eq '^[a-z0-9_]{1,16}$'; then
+            break
+        else
+            bsddialog --backtitle "LiteBSD Installer" \
+                --title "Error" \
+                --msgbox "Invalid username. Must be lowercase alphanumeric (max 16 chars)." 0 0
+        fi
+    done
+
+    exec 5>&1
+    REALNAME=$(bsddialog --backtitle "LiteBSD Installer" \
+        --title "Create Account: Full Name" \
+        --inputbox "Enter the user's full name (e.g. John Doe):" 0 0 2>&1 1>&5)
+    exec 5>&-
+
+    while :; do
+        exec 5>&1
+        PASS1=$(bsddialog --backtitle "LiteBSD Installer" \
+            --title "Create Account: Password" \
+            --passwordbox "Enter password for $USERNAME:" 0 0 2>&1 1>&5)
+        exec 5>&-
+
+        exec 5>&1
+        PASS2=$(bsddialog --backtitle "LiteBSD Installer" \
+            --title "Create Account: Confirm Password" \
+            --passwordbox "Re-enter password to confirm:" 0 0 2>&1 1>&5)
+        exec 5>&-
+
+        if [ "$PASS1" = "$PASS2" ] && [ -n "$PASS1" ]; then
+            PASSWORD="$PASS1"
+            break
+        else
+            bsddialog --backtitle "LiteBSD Installer" \
+                --title "Error" \
+                --msgbox "Passwords do not match or are empty. Try again." 0 0
+        fi
+    done
+
+    if bsddialog --backtitle "LiteBSD Installer" \
+        --title "Administrator Privileges" \
+        --yesno "Allow this user to run administrative tasks (enable sudo)?" 0 0; then
+        IS_ADMIN="YES"
+    fi
+fi
+
+# -------------------------------------------------------------
+# 4. Perform Configurations in Chroot Environment
+# -------------------------------------------------------------
+echo "Configuring desktop and user settings... Please wait."
+
+# Ensure dbus is enabled (critical for desktop environments)
+if [ "$DESKTOP" != "CLI" ]; then
+    echo 'dbus_enable="YES"' >> $BSDINSTALL_TMPETC/rc.conf
+    # Enable automatic graphics driver load for standard Intel/AMD systems
+    echo 'kld_list="i915kms amdgpu"' >> $BSDINSTALL_TMPETC/rc.conf
+fi
+
+# Configure display managers
+case "$DM" in
+    "SDDM")    echo 'sddm_enable="YES"' >> $BSDINSTALL_TMPETC/rc.conf ;;
+    "LightDM") echo 'lightdm_enable="YES"' >> $BSDINSTALL_TMPETC/rc.conf ;;
+    "GDM")     echo 'gdm_enable="YES"' >> $BSDINSTALL_TMPETC/rc.conf ;;
+esac
+
+# Create custom user account inside the chroot
+if [ "$ADD_USER" = "YES" ]; then
+    # Set wheel group if admin, else users
+    if [ "$IS_ADMIN" = "YES" ]; then
+        chroot $BSDINSTALL_CHROOT pw useradd -n "$USERNAME" -c "$REALNAME" -m -s /bin/sh -g wheel
+        # Ensure wheel members are allowed to sudo
+        mkdir -p $BSDINSTALL_CHROOT/usr/local/etc/sudoers.d
+        echo "%wheel ALL=(ALL:ALL) ALL" > $BSDINSTALL_CHROOT/usr/local/etc/sudoers.d/wheel
+    else
+        chroot $BSDINSTALL_CHROOT pw useradd -n "$USERNAME" -c "$REALNAME" -m -s /bin/sh -g users
+    fi
+
+    # Set password using stdin to pw
+    echo "$PASSWORD" | chroot $BSDINSTALL_CHROOT pw usermod "$USERNAME" -h 0
+
+    # Add user to video/realtime groups for 3D hardware acceleration and audio
+    chroot $BSDINSTALL_CHROOT pw groupmod video -m "$USERNAME" 2>/dev/null
+    chroot $BSDINSTALL_CHROOT pw groupmod realtime -m "$USERNAME" 2>/dev/null
+fi
+
+# -------------------------------------------------------------
+# 5. Handle Package Installation (Online vs Offline)
+# -------------------------------------------------------------
+# Check if internet is available by pinging public DNS
+IS_ONLINE="NO"
+if ping -c 1 -t 1 1.1.1.1 >/dev/null 2>&1; then
+    IS_ONLINE="YES"
+fi
+
+# Map desktop environment to package sets
+PKG_LIST="sudo"
+if [ "$DESKTOP" != "CLI" ]; then
+    PKG_LIST="$PKG_LIST xorg"
+fi
+case "$DESKTOP" in
+    "KDE")   PKG_LIST="$PKG_LIST kde5" ;;
+    "XFCE")  PKG_LIST="$PKG_LIST xfce4" ;;
+    "GNOME") PKG_LIST="$PKG_LIST gnome3" ;;
+esac
+case "$DM" in
+    "SDDM")    PKG_LIST="$PKG_LIST sddm" ;;
+    "LightDM") PKG_LIST="$PKG_LIST lightdm" ;;
+    "GDM")     PKG_LIST="$PKG_LIST gdm" ;;
+esac
+
+if [ "$IS_ONLINE" = "YES" -a "$DESKTOP" != "CLI" ]; then
+    # Online installation: Run pkg directly
+    (
+        echo "Updating package repository index..."
+        chroot $BSDINSTALL_CHROOT pkg update -f
+        echo "Installing selected Desktop Packages ($PKG_LIST)..."
+        echo "This will take several minutes."
+        chroot $BSDINSTALL_CHROOT pkg install -y $PKG_LIST
+    ) | bsddialog --backtitle "LiteBSD Installer" \
+                  --title "Installing Desktop Packages" \
+                  --infobox "Downloading and configuring the desktop environment. Please hold on..." 10 60
+else
+    # Offline fallback: Generate a helper script in /root that user can run later
+    HELPER_FILE="$BSDINSTALL_CHROOT/root/setup-desktop.sh"
+    
+    cat <<EOF > "$HELPER_FILE"
+#!/bin/sh
+#
+# LiteBSD Post-Install Desktop Setup
+#
+
+echo "LiteBSD Desktop Setup Helper"
+echo "============================="
+echo ""
+echo "Step 1: Checking internet connection..."
+until ping -c 1 -t 1 1.1.1.1 >/dev/null 2>&1; do
+    echo "Network connection not found. Please connect an ethernet cable or configure WiFi."
+    echo "Retrying in 5 seconds..."
+    sleep 5
+done
+
+echo "Network detected! Initializing package mirrors..."
+pkg update -f
+
+echo "Installing graphical package sets ($PKG_LIST)..."
+pkg install -y $PKG_LIST
+
+echo ""
+echo "Installation complete! Please reboot the system."
+EOF
+
+    chmod +x "$HELPER_FILE"
+
+    if [ "$DESKTOP" != "CLI" ]; then
+        bsddialog --backtitle "LiteBSD Installer" \
+            --title "Offline Mode: Setup Queued" \
+            --msgbox "No active internet connection was detected during installation.\n\nThe desktop environment packages could not be downloaded right now.\n\nWe have generated a helper script to complete the setup once you boot:\nSimply log in as root and run:\n\n   sh /root/setup-desktop.sh" 0 0
+    fi
+fi
+
+exit 0

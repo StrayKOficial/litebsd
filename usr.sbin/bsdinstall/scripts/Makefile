@@ -3,6 +3,7 @@
 SCRIPTS=auto \
 	adduser \
 	bootconfig \
+	desktopconfig \
 	checksum \
 	config \
 	docsinstall \
