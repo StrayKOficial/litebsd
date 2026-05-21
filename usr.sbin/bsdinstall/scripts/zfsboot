@@ -328,7 +328,136 @@ msg_please_enter_options_for_your_pool="Please enter options for your pool"
 msg_zfs_options_name="ZFS Pool Options"
 msg_zfs_options_name_help="Customize ZFS options for the pool to be created"
 
+# LiteBSD safety dialog strings
+msg_litebsd_safety_title="LiteBSD Safety Check"
+msg_litebsd_will_destroy="\\Z1\\ZrWILL BE COMPLETELY ERASED (UNRECOVERABLE):\\ZR\\Zn"
+msg_litebsd_will_keep="\\Z2\\ZrWILL BE KEPT SAFE (NOT TOUCHED):\\ZR\\Zn"
+msg_litebsd_no_other_os="  (no other operating systems or EFI partitions detected)"
+msg_litebsd_type_confirm="Type the name of the disk to confirm (or Cancel to go back):"
+msg_litebsd_wrong_confirm="Confirmation does not match. Installation cancelled."
+
 ############################################################ FUNCTIONS
+
+# litebsd_disk_rich_desc $diskname
+#
+# Output a friendly human-readable description for a disk device:
+# "<Model> (<Size>)" e.g. "Samsung SSD 870 EVO 500GB (466G)"
+# Falls back to the geom desc if no model is found.
+#
+litebsd_disk_rich_desc()
+{
+	local _disk="$1"
+	local _model _size _out
+
+	# Parse model and human size from geom disk list
+	_model=$( geom disk list "$_disk" 2>/dev/null | \
+		awk '/[[:space:]]descr:/ { sub(/.*descr:[[:space:]]+/,""); print; exit }' )
+	_size=$( geom disk list "$_disk" 2>/dev/null | \
+		awk '/Mediasize:/ { match($0,/\(([^)]+)\)/,a); print a[1]; exit }' )
+
+	if [ -n "$_model" ]; then
+		_out="$_model"
+		[ -n "$_size" ] && _out="$_out ($_size)"
+	 else
+		# Fallback: just the size
+		_out="$_disk"
+		[ -n "$_size" ] && _out="$_out ($_size)"
+	fi
+	echo "$_out"
+}
+
+# litebsd_disk_os_tags $diskname
+#
+# Return a warning tag string like "[HAS: EFI+Linux]" if existing OS
+# partitions are detected on the given disk. Empty string if clean.
+#
+litebsd_disk_os_tags()
+{
+	local _disk="$1" _warn=""
+	local _show
+	_show=$( gpart show "$_disk" 2>/dev/null )
+	[ -z "$_show" ] && { echo ""; return; }
+
+	echo "$_show" | awk '$3=="efi"' | grep -q . && _warn="${_warn}EFI+"
+	echo "$_show" | awk '$3~/linux/' | grep -q .  && _warn="${_warn}Linux+"
+	echo "$_show" | awk 'tolower($3)~/ms-basic-data/' | grep -q . && _warn="${_warn}Windows+"
+	[ -n "$_warn" ] && echo "[HAS: ${_warn%+}]" || echo ""
+}
+
+# dialog_litebsd_last_chance $disks ...
+#
+# A safer, more informative replacement for dialog_last_chance.
+# Shows:
+#   - WILL BE DESTROYED: each selected disk with model+size+existing OS
+#   - WILL BE KEPT SAFE: EFI/Linux/Windows partitions on OTHER disks
+# Requires user to type the target disk name to confirm.
+#
+dialog_litebsd_last_chance()
+{
+	local _selected_disks="$*"
+	local _disk _name _rich _tags _existing _line
+	local _destroy_list="" _safe_list=""
+
+	# Build destroy list (selected disks)
+	for _disk in $_selected_disks; do
+		_rich=$( litebsd_disk_rich_desc "$_disk" )
+		_tags=$( litebsd_disk_os_tags "$_disk" )
+		_line="  $_disk: $_rich"
+		[ -n "$_tags" ] && _line="$_line  \\Z1$_tags\\Zn"
+		_destroy_list="$_destroy_list\n$_line"
+	done
+
+	# Build safe list: all OTHER disks that have Linux/Windows/EFI
+	local _all_disks _is_selected
+	_all_disks=$( geom disk list 2>/dev/null | awk '/^Geom name:/{print $3}' )
+	for _disk in $_all_disks; do
+		_is_selected=0
+		for _s in $_selected_disks; do
+			[ "$_s" = "$_disk" ] && _is_selected=1
+		done
+		[ $_is_selected -eq 1 ] && continue
+		_tags=$( litebsd_disk_os_tags "$_disk" )
+		[ -z "$_tags" ] && continue
+		_rich=$( litebsd_disk_rich_desc "$_disk" )
+		_safe_list="$_safe_list\n  \\Z2$_disk: $_rich $_tags\\Zn"
+	done
+	[ -z "$_safe_list" ] && _safe_list="\n$msg_litebsd_no_other_os"
+
+	local _prompt
+	_prompt="$msg_litebsd_will_destroy"
+	_prompt="$_prompt$_destroy_list"
+	_prompt="$_prompt\n\n$msg_litebsd_will_keep"
+	_prompt="$_prompt$_safe_list"
+	_prompt="$_prompt\n\n$msg_litebsd_type_confirm"
+
+	# Require the user to type the disk name to proceed
+	local _answer
+	_answer=$( bsddialog \
+		--backtitle "$OSNAME Installer" \
+		--title "$msg_litebsd_safety_title" \
+		--colors \
+		--ok-label "Confirm" \
+		--cancel-label "Go Back" \
+		--inputbox "$_prompt" \
+		0 72 \
+		2>&1 1>/dev/tty ) || return 1
+
+	# Validate: the answer must exactly match one of the selected disks
+	local _matched=0
+	for _s in $_selected_disks; do
+		[ "$_answer" = "$_s" ] && _matched=1
+	done
+
+	if [ $_matched -eq 0 ]; then
+		bsddialog \
+			--backtitle "$OSNAME Installer" \
+			--title "Cancelled" \
+			--msgbox "$msg_litebsd_wrong_confirm" \
+			0 0
+		return 1
+	fi
+	return 0
+}
 
 # dialog_menu_main
 #
@@ -682,6 +811,14 @@ dialog_menu_layout()
 				desc=
 				$disk get name name
 				$disk get desc desc
+
+				# LiteBSD: enrich description with hardware model, size,
+				# and warn if existing Linux/Windows/EFI partitions are found
+				_rich=$( litebsd_disk_rich_desc "$name" )
+				[ -n "$_rich" ] && desc="$_rich"
+				_ostags=$( litebsd_disk_os_tags "$name" )
+				[ -n "$_ostags" ] && desc="$desc  *** $_ostags SELECTING WILL ERASE ***"
+
 				f_shell_escape "$desc" desc
 				f_getvar _${disk}_status:-off onoff
 				disk_check_list="$disk_check_list
@@ -859,32 +996,53 @@ zfs_create_diskpart()
 
 		#
 		# 2. Add small freebsd-boot and/or efi partition
+		#    LiteBSD: If an EFI System Partition (ESP) already exists on this
+		#    disk, we REUSE it instead of creating a new one. This prevents
+		#    accidentally destroying the GRUB/Windows bootloader in dual-boot
+		#    setups.
 		#
 		if [ "$ZFSBOOT_BOOT_TYPE" = "UEFI" -o \
 		     "$ZFSBOOT_BOOT_TYPE" = "BIOS+UEFI" ]
 		then
-			f_eval_catch -k justaddedpart $funcname gpart \
-			             "$GPART_ADD_ALIGN_LABEL_WITH_SIZE" \
-			             "$align_small" efiboot$index efi 260M \
-			             $disk || return $FAILURE
+			# LiteBSD: detect an existing ESP on the raw disk before GPT
+			# was destroyed. We read the pre-install ESP from a tempfile
+			# written before zfs_create_diskpart was called.
+			_existing_esp=$( cat ${TMPDIR:-"/tmp"}/bsdinstall-existing-esp-${disk} 2>/dev/null )
 
-			# We'll configure the ESP in bootconfig
-			# Note: This will always be p1
-			efibootpart="/dev/gpt/efiboot$index"
-			f_dprintf "$funcname: configuring ESP at [%s]" \
-			          "${efibootpart}"
-
-			f_eval_catch $funcname newfs_msdos "$NEWFS_ESP"\
-			             "$efibootpart" \
-			             || return $FAILURE
-			if [ $index -eq 0 ]; then
+			if [ -n "$_existing_esp" ] && [ $index -eq 0 ]; then
+				# Reuse the existing ESP — just mount it, don't format it
+				efibootpart="$_existing_esp"
+				f_dprintf "$funcname: REUSING existing ESP at [%s]" \
+				          "${efibootpart}"
 				f_eval_catch $funcname printf "$PRINTF_FSTAB" \
 					$efibootpart /boot/efi msdosfs \
-					rw 2 2 "$BSDINSTALL_TMPETC/fstab" \
+					rw,noatime 2 2 "$BSDINSTALL_TMPETC/fstab" \
 					|| return $FAILURE
 			else
-				# Record the extra ones
-				echo "${efibootpart}" >> ${TMPDIR:-"/tmp"}/bsdinstall-esps
+				# No existing ESP — create a fresh one as usual
+				f_eval_catch -k justaddedpart $funcname gpart \
+				             "$GPART_ADD_ALIGN_LABEL_WITH_SIZE" \
+				             "$align_small" efiboot$index efi 260M \
+				             $disk || return $FAILURE
+
+				# We'll configure the ESP in bootconfig
+				# Note: This will always be p1
+				efibootpart="/dev/gpt/efiboot$index"
+				f_dprintf "$funcname: configuring new ESP at [%s]" \
+				          "${efibootpart}"
+
+				f_eval_catch $funcname newfs_msdos "$NEWFS_ESP"\
+				             "$efibootpart" \
+				             || return $FAILURE
+				if [ $index -eq 0 ]; then
+					f_eval_catch $funcname printf "$PRINTF_FSTAB" \
+						$efibootpart /boot/efi msdosfs \
+						rw 2 2 "$BSDINSTALL_TMPETC/fstab" \
+						|| return $FAILURE
+				else
+					# Record the extra ones
+					echo "${efibootpart}" >> ${TMPDIR:-"/tmp"}/bsdinstall-esps
+				fi
 			fi
 		fi
 
@@ -1112,6 +1270,21 @@ zfs_create_boot()
 	fi
 	local n=0
 	for disk in $disks; do
+		# LiteBSD: Before destroying partitions, detect any existing
+		# EFI System Partition on this disk and save its device path.
+		# zfs_create_diskpart() will read this later to REUSE the ESP
+		# instead of formatting a new one (preserving GRUB/Windows).
+		local _esp_dev=""
+		_esp_dev=$( gpart show "$disk" 2>/dev/null | \
+			awk '$3 == "efi" { printf "/dev/%sp%s\n", "'"$disk"'", $NF; exit }' )
+		if [ -n "$_esp_dev" ]; then
+			echo "$_esp_dev" > ${TMPDIR:-"/tmp"}/bsdinstall-existing-esp-${disk}
+			f_dprintf "$funcname: Detected existing ESP [%s] on [%s]" \
+				  "$_esp_dev" "$disk"
+		else
+			rm -f ${TMPDIR:-"/tmp"}/bsdinstall-existing-esp-${disk}
+		fi
+
 		zfs_create_diskpart $disk $n || return $FAILURE
 		# Now $bootpart, $targetpart, and $swappart are set (suffix
 		# for $disk)
@@ -1623,7 +1796,9 @@ while :; do
 		# Last Chance!
 		#
 		if f_interactive; then
-			dialog_last_chance $ZFSBOOT_DISKS || continue
+			# LiteBSD: use the safer confirmation dialog that shows
+			# which partitions will be destroyed vs kept safe
+			dialog_litebsd_last_chance $ZFSBOOT_DISKS || continue
 		fi
 
 		#
